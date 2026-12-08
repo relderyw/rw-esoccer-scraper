@@ -24,6 +24,28 @@ if not MONGO_URI:
 client = AsyncIOMotorClient(MONGO_URI)
 db = client["estrelabet_esoccer"]
 matches = db["finished_matches"]
+MAX_STORED_MATCHES = 2000
+
+
+async def prune_oldest_matches() -> int:
+    total = await matches.count_documents({})
+    excess = total - MAX_STORED_MATCHES
+    if excess <= 0:
+        return 0
+
+    oldest_matches = await matches.find({}, {"_id": 1}).sort(
+        "finished_at", 1
+    ).limit(excess).to_list(length=excess)
+    old_ids = [match["_id"] for match in oldest_matches]
+    if not old_ids:
+        return 0
+
+    result = await matches.delete_many({"_id": {"$in": old_ids}})
+    print(
+        f"🧹 [MONGO] Removidos {result.deleted_count} registros mais antigos; "
+        f"limite: {MAX_STORED_MATCHES}."
+    )
+    return result.deleted_count
 
 # ====================== AUXILIARES ======================
 
@@ -333,6 +355,7 @@ async def whiz_store_finished(match_id: str, entry: Dict, snapshot: Dict | None)
     }
 
     await matches.update_one({"event_id": doc["event_id"]}, {"$set": doc}, upsert=True)
+    await prune_oldest_matches()
     finalization_label = (
         "tempo decorrido" if finalization_method == "elapsed_time"
         else "status do provedor"
@@ -490,6 +513,7 @@ async def get_by_event_id(event_id: str):
 
 @app.on_event("startup")
 async def startup():
+    await prune_oldest_matches()
     asyncio.create_task(whiz_scraper_loop())
 
 if __name__ == "__main__":
