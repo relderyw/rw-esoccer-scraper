@@ -1,6 +1,8 @@
 from fastapi import FastAPI
 from motor.motor_asyncio import AsyncIOMotorClient
+from dotenv import load_dotenv
 import httpx
+import socketio
 import asyncio
 import re
 import os
@@ -15,7 +17,15 @@ USER_TZ = timezone(timedelta(hours=-4))
 
 
 # ====================== CONFIG ======================
+load_dotenv()
 MONGO_URI = os.getenv("MONGO_URI")
+if not MONGO_URI:
+    raise RuntimeError("MONGO_URI não configurada; defina-a no ambiente ou no arquivo .env")
+
+ENABLE_ALTENAR_LEGACY_CLEANUP = os.getenv(
+    "ENABLE_ALTENAR_LEGACY_CLEANUP", ""
+).strip().lower() in {"1", "true", "yes"}
+
 client = AsyncIOMotorClient(MONGO_URI)
 db = client["estrelabet_esoccer"]
 matches = db["finished_matches"]
@@ -362,6 +372,254 @@ async def superbet_scraper_loop():
 
         await asyncio.sleep(30)
 
+# ====================== WHIZ (CYBERFIFA) ======================
+WHIZ_MATCHES_API = "https://api-gateway.whiz-wereshark.com/matches/get-many"
+WHIZ_SOCKET_URL = "https://api-gateway.whiz-wereshark.com"
+WHIZ_PARTNER_ID = os.getenv("WHIZ_EXTERNAL_PARTNER_ID")
+WHIZ_CATEGORY_SLUG = "cyberfifa"
+WHIZ_FINISHED_STATUSES = (
+    "encerrado", "encerrada", "finalizado", "finalizada",
+    "terminou", "terminado", "terminada",
+)
+WHIZ_CANCELLED_STATUSES = ("cancelad", "adiad", "anulad")
+
+# Jogos cyberfifa vistos no feed live: match_id -> metadados + contadores
+whiz_live_matches: Dict[str, Dict] = {}
+
+
+def whiz_parse_pair(value) -> tuple | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        return int(value.get("t1")), int(value.get("t2"))
+    except (TypeError, ValueError):
+        return None
+
+
+def whiz_extract_nick(raw: str) -> str:
+    # No feed da Whiz o formato e "Time (jogador)" (as vezes com sufixo "(E)")
+    match = re.search(r'\(([^()]+)\)', raw or "")
+    if match:
+        return match.group(1).strip()
+    return extract_pure_nick_canonical(raw)
+
+
+def whiz_parse_snapshot(message) -> Dict | None:
+    if not isinstance(message, dict) or message.get("messageType") != "match-info-snapshot":
+        return None
+    data = message.get("data")
+    if not isinstance(data, dict):
+        return None
+
+    match_id = str(data.get("matchId") or "").strip()
+    if not match_id:
+        return None
+
+    total = whiz_parse_pair(data.get("matchScore"))
+    periods = data.get("periodsScore") if isinstance(
+        data.get("periodsScore"), list) else []
+    first_half = whiz_parse_pair(periods[0]) if periods else None
+    match_time = data.get("matchTime")
+
+    return {
+        "match_id": match_id,
+        "status": str(data.get("status") or "").strip(),
+        "match_time": match_time if isinstance(match_time, (int, float)) else 0,
+        "ft_home": total[0] if total else None,
+        "ft_away": total[1] if total else None,
+        "ht_home": first_half[0] if first_half else 0,
+        "ht_away": first_half[1] if first_half else 0,
+    }
+
+
+async def whiz_snapshot_once(match_ids, timeout: float = 6.0) -> Dict[str, Dict]:
+    """Assina os ids no push server e coleta um snapshot de placar de cada um."""
+    if not WHIZ_PARTNER_ID:
+        raise RuntimeError("WHIZ_EXTERNAL_PARTNER_ID não configurado")
+
+    wanted = {str(mid) for mid in match_ids}
+    if not wanted:
+        return {}
+
+    results: Dict[str, Dict] = {}
+    done = asyncio.Event()
+    sio = socketio.AsyncClient(reconnection=False)
+
+    @sio.on("u")
+    async def _on_update(*args):
+        # O push server emite 'u' com mais de um argumento; o payload esta no dict
+        message = next((a for a in args if isinstance(a, dict)), None)
+        snapshot = whiz_parse_snapshot(message) if message else None
+        if snapshot and snapshot["match_id"] in wanted:
+            results[snapshot["match_id"]] = snapshot
+            if len(results) == len(wanted):
+                done.set()
+
+    try:
+        await sio.connect(
+            f"{WHIZ_SOCKET_URL}?Language=pt-BR&externalPartnerId={WHIZ_PARTNER_ID}",
+            socketio_path="/push-server-v2/",
+            transports=["websocket"],
+            wait_timeout=timeout,
+        )
+        await sio.emit("subscribe", {
+            "messageType": "subscribe-match-info",
+            "data": {"matchIds": [int(mid) for mid in wanted]},
+        })
+        try:
+            await asyncio.wait_for(done.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+    except Exception as e:
+        print(f"[WARN] Whiz socket falhou ({len(wanted)} ids): {e}")
+    finally:
+        try:
+            await sio.disconnect()
+        except Exception:
+            pass
+
+    return results
+
+
+async def whiz_store_finished(match_id: str, entry: Dict, snapshot: Dict | None) -> bool:
+    """Salva apenas snapshots com status final; retorna False para tentar novamente."""
+    if snapshot is None:
+        return False
+
+    status = snapshot["status"].lower()
+
+    if any(k in status for k in WHIZ_CANCELLED_STATUSES):
+        print(f"⏭️ [WHIZ] Ignorado (cancelado): {match_id} ({snapshot['status']})")
+        return True
+
+    if not any(k in status for k in WHIZ_FINISHED_STATUSES):
+        print(f"⏳ [WHIZ] Aguardando status final: {match_id} ({snapshot['status'] or 'vazio'})")
+        return False
+
+    if snapshot["ft_home"] is None or snapshot["ft_away"] is None:
+        print(f"⏳ [WHIZ] Aguardando placar completo: {match_id}")
+        return False
+
+    ft_home, ft_away = snapshot["ft_home"], snapshot["ft_away"]
+    home_raw, away_raw = entry["home_raw"], entry["away_raw"]
+    league_mapped = map_league_name(entry["tournament_slug"])
+
+    doc = {
+        "event_id": f"whiz-{match_id}",
+        "league": league_mapped,
+        "league_mapped": league_mapped,
+        "category_slug": WHIZ_CATEGORY_SLUG,
+        "tournament_slug": entry["tournament_slug"],
+        "home_raw": home_raw,
+        "away_raw": away_raw,
+        "home_nick": whiz_extract_nick(home_raw),
+        "away_nick": whiz_extract_nick(away_raw),
+        "ht_home": snapshot["ht_home"],
+        "ht_away": snapshot["ht_away"],
+        "ft_home": ft_home,
+        "ft_away": ft_away,
+        "status": snapshot["status"],
+        "home_score_ht": snapshot["ht_home"],
+        "away_score_ht": snapshot["ht_away"],
+        "home_score_ft": ft_home,
+        "away_score_ft": ft_away,
+        "started_at": entry["started_at"],
+        "finished_at": datetime.now(USER_TZ),
+        "source": "whiz_api",
+    }
+
+    await matches.update_one({"event_id": doc["event_id"]}, {"$set": doc}, upsert=True)
+    print(
+        f"✅ WHIZ: {doc['home_nick']} {ft_home}-{ft_away} {doc['away_nick']} ({doc['league_mapped']})")
+    return True
+
+
+async def whiz_scraper_loop():
+    print("🚀 Whiz CyberFIFA scraper iniciado (10s)")
+    if not WHIZ_PARTNER_ID:
+        print("⚠️ [WHIZ] Desativado: configure WHIZ_EXTERNAL_PARTNER_ID no ambiente.")
+        return
+
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "x-external-partner-id": WHIZ_PARTNER_ID,
+        "x-lang": "pt-BR",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    }
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        while True:
+            try:
+                r = await client.post(
+                    WHIZ_MATCHES_API,
+                    json={"service": "live", "sportId": 18, "limit": 200},
+                    headers=headers,
+                )
+                r.raise_for_status()
+                items = ((r.json().get("result") or {}).get("items")) or []
+
+                current_ids = set()
+                for item in items:
+                    if str((item.get("category") or {}).get("slug", "")).lower() != WHIZ_CATEGORY_SLUG:
+                        continue
+                    match_id = str(item.get("id") or "")
+                    if not match_id.isdigit():
+                        continue
+                    current_ids.add(match_id)
+
+                    entry = whiz_live_matches.get(match_id)
+                    if entry is None:
+                        started_at = None
+                        start_at = item.get("startAt")
+                        if isinstance(start_at, (int, float)):
+                            started_at = datetime.fromtimestamp(
+                                start_at, tz=timezone.utc).astimezone(USER_TZ)
+                        whiz_live_matches[match_id] = {
+                            "home_raw": (item.get("homeTeam") or {}).get("name") or "",
+                            "away_raw": (item.get("awayTeam") or {}).get("name") or "",
+                            "tournament_slug": (item.get("tournament") or {}).get("slug") or "",
+                            "started_at": started_at,
+                            "misses": 0,
+                            "finalize_attempts": 0,
+                        }
+                        print(
+                            f"🔎 [WHIZ] CyberFIFA detectado: {match_id} {whiz_live_matches[match_id]['home_raw']} x {whiz_live_matches[match_id]['away_raw']}")
+                    else:
+                        entry["misses"] = 0
+
+                # Jogo saiu do feed live por 2 ciclos = finalizado
+                to_finalize = []
+                for match_id, entry in whiz_live_matches.items():
+                    if match_id in current_ids:
+                        continue
+                    entry["misses"] += 1
+                    if entry["misses"] >= 2:
+                        to_finalize.append(match_id)
+
+                if to_finalize:
+                    snapshots = await whiz_snapshot_once(to_finalize)
+                    for match_id in to_finalize:
+                        entry = whiz_live_matches[match_id]
+                        handled = await whiz_store_finished(
+                            match_id, entry, snapshots.get(match_id))
+                        if handled:
+                            whiz_live_matches.pop(match_id, None)
+                        elif entry["finalize_attempts"] >= 2:
+                            print(
+                                f"⚠️ [WHIZ] Sem confirmação final após 3 tentativas; "
+                                f"não salvo: {match_id}"
+                            )
+                            whiz_live_matches.pop(match_id, None)
+                        else:
+                            entry["finalize_attempts"] += 1
+                            entry["misses"] = 0
+
+            except Exception as e:
+                print(f"[WHIZ] erro no loop: {e}")
+
+            await asyncio.sleep(10)
+
 # ====================== SCRAPER LOOP ======================
 
 
@@ -606,20 +864,24 @@ async def get_by_event_id(event_id: str):
 
 @app.on_event("startup")
 async def startup():
-    print("🧹 [CLEANUP] Removendo jogos legados da Altenar (que não são Valhalla/Valkyrie)...")
-    try:
-        result = await matches.delete_many({
-            "source": "desaparecimento_cache_tracker",
-            "league_mapped": {"$not": {"$regex": "VALHALLA|VALKYRIE|VALKIRYE", "$options": "i"}}
-        })
-        print(
-            f"🧹 [CLEANUP] {result.deleted_count} jogos legados removidos com sucesso!")
-    except Exception as e:
-        print(f"Erro no cleanup: {e}")
+    if ENABLE_ALTENAR_LEGACY_CLEANUP:
+        print("🧹 [CLEANUP] Removendo jogos legados da Altenar (que não são Valhalla/Valkyrie)...")
+        try:
+            result = await matches.delete_many({
+                "source": "desaparecimento_cache_tracker",
+                "league_mapped": {"$not": {"$regex": "VALHALLA|VALKYRIE|VALKIRYE", "$options": "i"}}
+            })
+            print(
+                f"🧹 [CLEANUP] {result.deleted_count} jogos legados removidos com sucesso!")
+        except Exception as e:
+            print(f"Erro no cleanup: {e}")
+    else:
+        print("⏭️ [CLEANUP] Limpeza Altenar desativada (padrão seguro).")
 
     asyncio.create_task(superbet_struct_cacher_loop())
     asyncio.create_task(superbet_scraper_loop())
     asyncio.create_task(scraper_loop())
+    asyncio.create_task(whiz_scraper_loop())
 
 if __name__ == "__main__":
     import uvicorn
