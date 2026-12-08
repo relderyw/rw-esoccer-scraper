@@ -146,6 +146,7 @@ WHIZ_FINISHED_STATUSES = (
 WHIZ_CANCELLED_STATUSES = ("cancelad", "adiad", "anulad")
 WHIZ_FINALIZE_MAX_ATTEMPTS = 30
 WHIZ_FINALIZE_LOG_INTERVAL = 6
+WHIZ_TIME_FINALIZATION_SECONDS = {"3": 7 * 60, "4": 9 * 60}
 
 # Jogos cyberfifa vistos no feed live: match_id -> metadados + contadores
 whiz_live_matches: Dict[str, Dict] = {}
@@ -194,6 +195,29 @@ def whiz_parse_snapshot(message) -> Dict | None:
         "ht_home": first_half[0] if first_half else 0,
         "ht_away": first_half[1] if first_half else 0,
     }
+
+
+def whiz_time_finalization_ready(entry: Dict, snapshot: Dict) -> bool:
+    status = str(snapshot.get("status") or "").lower()
+    if "2" not in status or "tempo" not in status:
+        return False
+
+    started_at = entry.get("started_at")
+    if not isinstance(started_at, datetime):
+        return False
+
+    duration_match = re.search(
+        r"2x([34])", str(entry.get("tournament_slug") or "").lower())
+    if not duration_match:
+        return False
+
+    if started_at.tzinfo is None:
+        started_at = started_at.replace(tzinfo=timezone.utc)
+    elapsed_seconds = (
+        datetime.now(timezone.utc) - started_at.astimezone(timezone.utc)
+    ).total_seconds()
+    required_seconds = WHIZ_TIME_FINALIZATION_SECONDS[duration_match.group(1)]
+    return elapsed_seconds >= required_seconds
 
 
 async def whiz_snapshot_once(match_ids, timeout: float = 6.0) -> Dict[str, Dict]:
@@ -246,7 +270,7 @@ async def whiz_snapshot_once(match_ids, timeout: float = 6.0) -> Dict[str, Dict]
 
 
 async def whiz_store_finished(match_id: str, entry: Dict, snapshot: Dict | None) -> bool:
-    """Salva apenas snapshots com status final; retorna False para tentar novamente."""
+    """Salva o placar após status final ou após o limite de tempo configurado."""
     if snapshot is None:
         return False
 
@@ -256,15 +280,19 @@ async def whiz_store_finished(match_id: str, entry: Dict, snapshot: Dict | None)
         print(f"⏭️ [WHIZ] Ignorado (cancelado): {match_id} ({snapshot['status']})")
         return True
 
+    finalization_method = "provider_status"
     if not any(k in status for k in WHIZ_FINISHED_STATUSES):
-        attempt = entry["finalize_attempts"]
-        if attempt == 1 or attempt % WHIZ_FINALIZE_LOG_INTERVAL == 0:
-            print(
-                f"⏳ [WHIZ] Aguardando status final: {match_id} "
-                f"({snapshot['status'] or 'vazio'}; tentativa "
-                f"{attempt}/{WHIZ_FINALIZE_MAX_ATTEMPTS})"
-            )
-        return False
+        if whiz_time_finalization_ready(entry, snapshot):
+            finalization_method = "elapsed_time"
+        else:
+            attempt = entry["finalize_attempts"]
+            if attempt == 1 or attempt % WHIZ_FINALIZE_LOG_INTERVAL == 0:
+                print(
+                    f"⏳ [WHIZ] Aguardando finalização: {match_id} "
+                    f"({snapshot['status'] or 'vazio'}; tentativa "
+                    f"{attempt}/{WHIZ_FINALIZE_MAX_ATTEMPTS})"
+                )
+            return False
 
     if snapshot["ft_home"] is None or snapshot["ft_away"] is None:
         attempt = entry["finalize_attempts"]
@@ -301,11 +329,18 @@ async def whiz_store_finished(match_id: str, entry: Dict, snapshot: Dict | None)
         "started_at": entry["started_at"],
         "finished_at": datetime.now(USER_TZ),
         "source": "whiz_api",
+        "finalization_method": finalization_method,
     }
 
     await matches.update_one({"event_id": doc["event_id"]}, {"$set": doc}, upsert=True)
+    finalization_label = (
+        "tempo decorrido" if finalization_method == "elapsed_time"
+        else "status do provedor"
+    )
     print(
-        f"✅ WHIZ: {doc['home_nick']} {ft_home}-{ft_away} {doc['away_nick']} ({doc['league_mapped']})")
+        f"✅ WHIZ: {doc['home_nick']} {ft_home}-{ft_away} {doc['away_nick']} "
+        f"({doc['league_mapped']}; finalização por {finalization_label})"
+    )
     return True
 
 
@@ -363,7 +398,7 @@ async def whiz_scraper_loop():
                     else:
                         entry["misses"] = 0
 
-                # Jogo saiu do feed live por 2 ciclos = finalizado
+                # A ausência por dois ciclos apenas libera a tentativa de finalização.
                 to_finalize = []
                 for match_id, entry in whiz_live_matches.items():
                     if match_id in current_ids:
@@ -383,7 +418,7 @@ async def whiz_scraper_loop():
                             whiz_live_matches.pop(match_id, None)
                         elif entry["finalize_attempts"] >= WHIZ_FINALIZE_MAX_ATTEMPTS:
                             print(
-                                f"⚠️ [WHIZ] Sem confirmação final após "
+                                f"⚠️ [WHIZ] Sem critério de finalização após "
                                 f"{WHIZ_FINALIZE_MAX_ATTEMPTS} tentativas; "
                                 f"não salvo: {match_id}"
                             )
