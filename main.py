@@ -144,6 +144,8 @@ WHIZ_FINISHED_STATUSES = (
     "terminou", "terminado", "terminada",
 )
 WHIZ_CANCELLED_STATUSES = ("cancelad", "adiad", "anulad")
+WHIZ_FINALIZE_MAX_ATTEMPTS = 30
+WHIZ_FINALIZE_LOG_INTERVAL = 6
 
 # Jogos cyberfifa vistos no feed live: match_id -> metadados + contadores
 whiz_live_matches: Dict[str, Dict] = {}
@@ -255,11 +257,22 @@ async def whiz_store_finished(match_id: str, entry: Dict, snapshot: Dict | None)
         return True
 
     if not any(k in status for k in WHIZ_FINISHED_STATUSES):
-        print(f"⏳ [WHIZ] Aguardando status final: {match_id} ({snapshot['status'] or 'vazio'})")
+        attempt = entry["finalize_attempts"]
+        if attempt == 1 or attempt % WHIZ_FINALIZE_LOG_INTERVAL == 0:
+            print(
+                f"⏳ [WHIZ] Aguardando status final: {match_id} "
+                f"({snapshot['status'] or 'vazio'}; tentativa "
+                f"{attempt}/{WHIZ_FINALIZE_MAX_ATTEMPTS})"
+            )
         return False
 
     if snapshot["ft_home"] is None or snapshot["ft_away"] is None:
-        print(f"⏳ [WHIZ] Aguardando placar completo: {match_id}")
+        attempt = entry["finalize_attempts"]
+        if attempt == 1 or attempt % WHIZ_FINALIZE_LOG_INTERVAL == 0:
+            print(
+                f"⏳ [WHIZ] Aguardando placar completo: {match_id} "
+                f"(tentativa {attempt}/{WHIZ_FINALIZE_MAX_ATTEMPTS})"
+            )
         return False
 
     ft_home, ft_away = snapshot["ft_home"], snapshot["ft_away"]
@@ -363,18 +376,19 @@ async def whiz_scraper_loop():
                     snapshots = await whiz_snapshot_once(to_finalize)
                     for match_id in to_finalize:
                         entry = whiz_live_matches[match_id]
+                        entry["finalize_attempts"] += 1
                         handled = await whiz_store_finished(
                             match_id, entry, snapshots.get(match_id))
                         if handled:
                             whiz_live_matches.pop(match_id, None)
-                        elif entry["finalize_attempts"] >= 2:
+                        elif entry["finalize_attempts"] >= WHIZ_FINALIZE_MAX_ATTEMPTS:
                             print(
-                                f"⚠️ [WHIZ] Sem confirmação final após 3 tentativas; "
+                                f"⚠️ [WHIZ] Sem confirmação final após "
+                                f"{WHIZ_FINALIZE_MAX_ATTEMPTS} tentativas; "
                                 f"não salvo: {match_id}"
                             )
                             whiz_live_matches.pop(match_id, None)
                         else:
-                            entry["finalize_attempts"] += 1
                             entry["misses"] = 0
 
             except Exception as e:
