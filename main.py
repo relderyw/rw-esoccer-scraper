@@ -1,15 +1,18 @@
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header, HTTPException
 from motor.motor_asyncio import AsyncIOMotorClient
 from dotenv import load_dotenv
 import httpx
 import socketio
 import asyncio
+import hmac
 import re
 import os
 from datetime import datetime, timezone, timedelta
 from typing import Dict
 
-app = FastAPI(title="RW Tips - Esoccer Result Scraper v2.0")
+# Sem /docs nem /openapi.json: a lista de rotas não fica pública.
+app = FastAPI(title="RW Tips - Esoccer Result Scraper v2.0",
+              docs_url=None, redoc_url=None, openapi_url=None)
 
 # Fuso horário do usuário (UTC-4)
 USER_TZ = timezone(timedelta(hours=-4))
@@ -20,6 +23,17 @@ load_dotenv()
 MONGO_URI = os.getenv("MONGO_URI")
 if not MONGO_URI:
     raise RuntimeError("MONGO_URI não configurada; defina-a no ambiente ou no arquivo .env")
+
+# Senha que o site envia no cabeçalho X-Api-Key. Sem ela configurada, a API recusa todos os pedidos de dados.
+API_KEY = os.getenv("HISTORY_API_KEY", "").strip()
+
+
+async def require_key(x_api_key: str = Header(default="")):
+    if not API_KEY:
+        raise HTTPException(status_code=503, detail="HISTORY_API_KEY não configurada")
+    if not hmac.compare_digest(x_api_key.encode(), API_KEY.encode()):
+        raise HTTPException(status_code=401, detail="Não autorizado")
+
 
 client = AsyncIOMotorClient(MONGO_URI)
 db = client["estrelabet_esoccer"]
@@ -463,7 +477,7 @@ async def health():
 
 
 
-@app.get("/api/history")
+@app.get("/api/history", dependencies=[Depends(require_key)])
 async def get_history(page: int = 1, limit: int = 30):
     five_days_ago = datetime.now(USER_TZ) - timedelta(days=5)
 
@@ -490,7 +504,7 @@ async def get_history(page: int = 1, limit: int = 30):
     return {"results": results, "page": page, "total": total}
 
 
-@app.get("/api/finished/{event_id}")
+@app.get("/api/finished/{event_id}", dependencies=[Depends(require_key)])
 async def get_by_event_id(event_id: str):
     doc = await matches.find_one({"event_id": event_id})
     if doc:
